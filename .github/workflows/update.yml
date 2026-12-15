@@ -1,0 +1,176 @@
+name: Update
+
+# Keep bucket/fission-cli.json on the latest Fission release.
+#
+# Fission's release builds and smoke-installs fission-cli.scoop.json; this
+# carries it. scripts/bucket.py checks it against the tag and SHA256SUMS and
+# refuses to move back; Scoop installs it on Windows and fission_cli must
+# report the tag and the release's commit; only then is it committed.
+#
+# Fission's "Release downstream" workflow dispatches this when a release is
+# published; the weekly schedule catches up. Pull requests run the same
+# install for the manifest they carry.
+
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+      && format('release {0}{1} [{2}]', inputs.tag || 'latest', inputs.dry_run && ' (dry-run)' || '', inputs.request_id)
+      || github.event_name == 'pull_request' && 'pull request'
+      || 'scheduled check' }}
+
+on:
+  schedule:
+    - cron: "53 5 * * 3"
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Fission release tag (empty for the latest release)
+        type: string
+        default: ""
+      sha:
+        description: The commit the release's release.json names (checked when set)
+        type: string
+        default: ""
+      dry_run:
+        description: Check and install, commit nothing
+        type: boolean
+        default: false
+      request_id:
+        description: Set by Fission's Release downstream workflow to find this run
+        type: string
+        default: ""
+      latest:
+        description: Set by Release downstream (informational; checked again here)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: false
+
+env:
+  # ScoopInstaller/Install's install.ps1 at a fixed commit, digest-checked
+  # (the same pin as Fission's cd.yml smoke).
+  SCOOP_INSTALLER_COMMIT: e983215f03f87e63e341337fe106fb5fc9c35bd1
+  SCOOP_INSTALLER_SHA256: 4d2e09ddc6deba5268dc8125f5234c16327cc3f39b104172e91fe3838ac9c639
+
+jobs:
+  release:
+    name: Release
+    # First-party: the check tracks Fission main.
+    uses: fission-systems/Fission/.github/workflows/release-identity.yml@ci/release-identity # zizmor: ignore[unpinned-uses]
+    with:
+      tag: ${{ inputs.tag }}
+      sha: ${{ inputs.sha }}
+      follow_latest: true
+
+  prepare:
+    needs: release
+    if: needs.release.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Tests
+        run: python3 -m unittest discover -s scripts -v
+      - name: The release's manifest
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" -R fission-systems/Fission -p fission-cli.scoop.json -p SHA256SUMS -D "$RUNNER_TEMP/in"
+          python3 scripts/bucket.py "$TAG" "$RUNNER_TEMP/in/fission-cli.scoop.json" "$RUNNER_TEMP/in/SHA256SUMS"
+          git diff --stat
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bucket
+          path: bucket/
+
+  install:
+    needs: [release, prepare]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bucket
+          path: bucket
+      - name: Scoop install
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'install-scoop.ps1'
+          Invoke-WebRequest -UseBasicParsing -OutFile $installer `
+            "https://raw.githubusercontent.com/ScoopInstaller/Install/$env:SCOOP_INSTALLER_COMMIT/install.ps1"
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne $env:SCOOP_INSTALLER_SHA256.ToUpper()) {
+            throw 'install.ps1 digest mismatch'
+          }
+          & $installer -RunAsAdmin
+          $shims = Join-Path $env:USERPROFILE 'scoop\shims'
+          $env:PATH = "$shims;$env:PATH"
+          scoop install (Resolve-Path bucket\fission-cli.json)
+          if ($LASTEXITCODE -ne 0) { throw "scoop install failed ($LASTEXITCODE)" }
+          scoop list fission-cli
+          Add-Content $env:GITHUB_PATH $shims
+      - name: fission_cli is the release
+        shell: bash
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+          SHA: ${{ needs.release.outputs.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          got=$(fission_cli --version)
+          echo "$got"
+          version=$(python -c 'import json; print(json.load(open("bucket/fission-cli.json"))["version"])')
+          # A pull request installs the manifest it carries, which may be older
+          # than the latest release; a release run installs that release.
+          want="v${version}"
+          [ "$EVENT" = pull_request ] || want="$TAG"
+          case "$got" in
+            *"(${want}, commit "*) ;;
+            *) echo "::error::installed '$got', expected ${want}"; exit 1 ;;
+          esac
+          if [ "$want" = "$TAG" ] && [[ "$got" != *"commit ${SHA})"* ]]; then
+            echo "::error::installed '$got', expected commit ${SHA}"; exit 1
+          fi
+
+  commit:
+    needs: [release, install]
+    if: github.event_name != 'pull_request' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bucket
+          path: "${{ runner.temp }}/bucket"
+      - name: Commit
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Re-check against main as it is now (another run may have moved it).
+          gh_sums="$RUNNER_TEMP/SHA256SUMS"
+          curl -fsSL -o "$gh_sums" "https://github.com/fission-systems/Fission/releases/download/${TAG}/SHA256SUMS"
+          python3 scripts/bucket.py "$TAG" "$RUNNER_TEMP/bucket/fission-cli.json" "$gh_sums"
+          if git diff --quiet; then
+            echo "The bucket already has ${TAG}; nothing to commit." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "fission-cli: ${TAG#v}"
+          git push
+          echo "Committed ${TAG}: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,30 @@
+{
+    "version": "1.2.0",
+    "description": "Agent-first binary analysis and decompilation CLI",
+    "homepage": "https://github.com/fission-systems/Fission",
+    "license": "Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/fission-systems/Fission/releases/download/v1.2.0/fission-x86_64-pc-windows-msvc.zip",
+            "hash": "9061fc1f8418ff6d042c83e9c5b9464a9e52d34f1e40b86a4be3c071100a4f5a"
+        }
+    },
+    "extract_dir": "fission-x86_64-pc-windows-msvc",
+    "bin": "bin\\fission_cli.exe",
+    "suggest": {
+        "vcredist": "extras/vcredist2022"
+    },
+    "checkver": {
+        "github": "https://github.com/fission-systems/Fission"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/fission-systems/Fission/releases/download/v$version/fission-x86_64-pc-windows-msvc.zip",
+                "hash": {
+                    "url": "$url.sha256"
+                }
+            }
+        }
+    }
+}
